@@ -10,6 +10,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from itertools import islice
 from math import ceil, gcd
 from typing import TYPE_CHECKING
@@ -29,6 +30,7 @@ from ..config import (
     KVCRConfig,
     TelemetryStats,
     _validate_pool_layouts,
+    _validate_ttl_ms,
 )
 from ..hints.dispatcher import HintDispatcher
 from ..hints.hint_handler import _IndependentHintHandler
@@ -52,6 +54,7 @@ from ..types import (
     ReleaseHandle,
     ReleaseResult,
 )
+from .idle_ttl import _IdleStamp, _IdleSweepWorker, _IdleTTL
 from .invalidation import _InvalidationHandler
 from .policy_runtime import _PolicyInvoker
 from .progress import (
@@ -86,6 +89,14 @@ _Timer = Callable[[], float | None]
 _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
+
+
+# Reuse the immutable results for every key in a query batch.
+_LOCAL_HIT = (QueryStatus.HIT, CacheTier.LOCAL_G2)
+_LOCAL_FILLING = (QueryStatus.FETCHING, CacheTier.LOCAL_G2)
+_G3_FETCHABLE = (QueryStatus.FETCHABLE, CacheTier.G3)
+_REMOTE_FETCHABLE = (QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)
+_MISS = (QueryStatus.MISS, None)
 
 
 def _is_batch_sequence(value: object) -> bool:
@@ -186,9 +197,8 @@ class _BlockRecord(msgspec.Struct, gc=False):
     access_count: int = 0
     last_access: float | None = None
     position: int = -1
-    # Close G2 to new reads; retain the record until existing users drain.
-    pending_invalidation: bool = False
     block_hash: int | bytes | None = None
+    idle: _IdleStamp | None = None
 
     def add_in_flight_op(self, op_id: _OpId) -> None:
         if self.in_flight_ops is None:
@@ -235,6 +245,12 @@ class _KVCRCore:
             raise ValueError("registration elements must match configured pool sizes")
         if self.config.operation_timeout_ms <= 0:
             raise ValueError("operation_timeout_ms must be positive")
+        idle_ms = config.idle_ttl_ms
+        if idle_ms is not None:
+            _validate_ttl_ms("idle_ttl_ms", idle_ms)
+        interval = config.ttl_sweep_interval_ms
+        _validate_ttl_ms("ttl_sweep_interval_ms", interval)
+        self._idle_ttl = _IdleTTL(idle_ms, interval) if idle_ms is not None else None
         grace_ms = self.config.partial_delivery_grace_ms
         if type(grace_ms) is not int or grace_ms < 0:
             raise ValueError("partial_delivery_grace_ms must be a non-negative integer")
@@ -299,9 +315,19 @@ class _KVCRCore:
             raise ValueError("G3 requires configured local DRAM")
         # Serialize caller metadata transactions with progress-side source claims.
         self._state_lock = threading.RLock()
+        # Owner-only reads need serialization only after enabling background expiry.
+        self._residency_read_lock = nullcontext()
+        self._idle_worker: _IdleSweepWorker | None = None
+        self._idle_inventory: deque[InventoryEvent] | None = None
+        self._in_idle_sweep = False
+        self._idle_capacity_pending = False
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
         self._block_hash_map: dict[int | bytes, BlockKey | set[BlockKey]] = {}
-        self._retained_g3_keys: Collection[BlockKey] = ()
+        self._retained_g3: dict[BlockKey, _G3Residency] = {}
+        self._idle_generation = 0
+        self._idle_stamp_lock = nullcontext()
+        self._guard_serving = False
+        self._idle_publish: Callable[[BlockKey, _BlockRecord, bool], None] | None = None
         # Preserve remote selections until a successful fetch or discard_hint().
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
         self._no_retain: set[int] = set()
@@ -439,14 +465,23 @@ class _KVCRCore:
             ),
         )
 
+        if self._idle_ttl is not None and self._local_dram is not None:
+            self._enable_idle_sweeps()
+
     def start(self) -> None:
         self._progress.start()
 
     def is_quiescent(self) -> bool:
-        """Report whether native progress can still access backend resources."""
-        return self._progress.is_quiescent()
+        """Both background threads must stop before the caller can unmap the pool."""
+        return (
+            self._idle_worker is None or self._idle_worker.is_stopped()
+        ) and self._progress.is_quiescent()
 
-    def adopt_recovery_records(self, records: dict[BlockKey, _BlockRecord]) -> None:
+    def adopt_recovery_records(
+        self,
+        records: dict[BlockKey, _BlockRecord],
+        prune_on_install: Callable[[float], bool] | None = None,
+    ) -> None:
         """Seed a core that has not started with recovered residencies.
 
         Admission runs once per block, and ranking runs after all of them.
@@ -457,11 +492,17 @@ class _KVCRCore:
         if local_dram is None:
             raise RecoveryMirrorError("recovered records need a local DRAM tier")
         g3 = self._g3
-        if g3 is None and any(record.g3 is not None for record in records.values()):
-            raise RecoveryMirrorError("recovered G3 residency has no configured G3")
+        timed = []
+        for key, record in records.items():
+            if record.g3 is not None and g3 is None:
+                raise RecoveryMirrorError("recovered G3 residency has no configured G3")
+            if record.idle is not None:
+                timed.append(key)
         if self._block_record_map:
             raise RecoveryMirrorError("recovered records need a core that holds none")
 
+        if timed:
+            self._restore_idle(records, timed, prune_on_install)
         # Transfer, not copy: rebuilding costs a second population of the set.
         self._block_record_map = records
 
@@ -472,7 +513,7 @@ class _KVCRCore:
         # One admission per block: _on_ingest fires only for a single-tier block,
         # so routing through it would skip everything recovered into both.
         for key, record in records.items():
-            if record.local_dram is None and key in self._retained_g3_keys:
+            if record.local_dram is None and key in self._retained_g3:
                 self._update_block_hash_index(key, record)
                 continue
             if (
@@ -507,7 +548,8 @@ class _KVCRCore:
         hints: msgspec.Struct,
         request_id: str | None = None,
     ) -> None:
-        self._hints_dispatcher.submit(hints, request_id)
+        with self._residency_read_lock:
+            self._hints_dispatcher.submit(hints, request_id)
 
     def discard_hint(self, request_id: str) -> None:
         self._remote_delivery_keys.pop(request_id, None)
@@ -520,6 +562,15 @@ class _KVCRCore:
         dict[int, str],
     ]:
         """Find readable DRAM on the owner thread. The transfer claims it later."""
+        with self._residency_read_lock:
+            return self._resolve_hashes_locked(hashes)
+
+    def _resolve_hashes_locked(
+        self, hashes: Collection[int]
+    ) -> tuple[
+        dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]],
+        dict[int, str],
+    ]:
         source_index = self._local_dram._pools._source_state.index
         groups: dict[tuple[tuple[str, ...], tuple[int, ...]], dict[BlockKey, int]] = {}
         failures: dict[int, str] = {}
@@ -536,7 +587,7 @@ class _KVCRCore:
                 continue
             else:
                 matches, reason = (key,), "source_not_transferable"
-            if self._retained_g3_keys and all(
+            if self._retained_g3 and all(
                 self._block_record_map[k].local_dram is None for k in matches
             ):
                 reason = "not_found"
@@ -570,15 +621,33 @@ class _KVCRCore:
         may also use opportunistic querying when enabled.
         Usable remote selections persist until successful fetch or discard_hint.
         """
+        if self._idle_worker is None:
+            return self._query_locked(keys, request_id)
+        with self._state_lock:
+            return self._query_locked(keys, request_id)
+
+    def _query_locked(
+        self,
+        keys: Collection[BlockKey],
+        request_id: str | None = None,
+    ) -> list[tuple[QueryStatus, CacheTier | None]]:
         statuses = []
-        remote_keys = self._remote_delivery_keys.get(request_id, ())
+        pending = self._invalidation_handler.pending_keys
+        remote_keys = (
+            self._remote_delivery_keys.get(request_id)
+            if request_id is not None
+            else None
+        )
         for key in keys:
             record = self._block_record_map.get(key)
-            if record is not None and record.pending_invalidation:
-                statuses.append((QueryStatus.MISS, None))
+            if record is None:
+                residency = None
+            elif pending and key in pending:
+                statuses.append(_MISS)
                 continue
-            residency = record.local_dram if record is not None else None
-            if key in remote_keys:
+            else:
+                residency = record.local_dram
+            if remote_keys and key in remote_keys:
                 fetching_locally = (
                     residency is not None
                     and residency.state is _LocalDramState.FILLING
@@ -593,27 +662,27 @@ class _KVCRCore:
                 )
                 if not fetching_locally:
                     if self._remote_fw_dram.query(key, request_id):
-                        statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                        statuses.append(_REMOTE_FETCHABLE)
                         continue
                     if not self._is_complete_local_residency(residency):
-                        statuses.append((QueryStatus.MISS, None))
+                        statuses.append(_MISS)
                         continue
             if residency is not None and residency.state is _LocalDramState.READY:
-                statuses.append((QueryStatus.HIT, CacheTier.LOCAL_G2))
+                statuses.append(_LOCAL_HIT)
             elif residency is not None and residency.state is _LocalDramState.FILLING:
-                statuses.append((QueryStatus.FETCHING, CacheTier.LOCAL_G2))
+                statuses.append(_LOCAL_FILLING)
             elif record is not None and record.g3 is not None:
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.G3))
+                statuses.append(_G3_FETCHABLE)
             # Remote hints are request-scoped and advisory, not block residency.
             elif request_id is not None and self._remote_fw_dram.query(key, request_id):
-                statuses.append((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2))
+                statuses.append(_REMOTE_FETCHABLE)
                 if not remote_keys:
                     remote_keys = self._remote_delivery_keys.setdefault(
                         request_id, set()
                     )
                 remote_keys.add(key)
             else:
-                statuses.append((QueryStatus.MISS, None))
+                statuses.append(_MISS)
         if self._query_diagnostics is not None:
             self._log_query_diagnostics(statuses, request_id)
         return statuses
@@ -686,7 +755,7 @@ class _KVCRCore:
     ) -> CacheTier | None:
         if record is None:
             return CacheTier.REMOTE_G2
-        if record.pending_invalidation:
+        if key in self._invalidation_handler.pending_keys:
             return None
         residency = record.local_dram
         if key in remote_keys and (
@@ -709,7 +778,7 @@ class _KVCRCore:
     ) -> OpHandle:
         op_handle = self._next_op_handle
         self._next_op_handle += 1
-        deadline = self._operation_deadline()
+        _, deadline = self._operation_window()
         local_dram = self._local_dram
         normalized: Mapping[BlockKey, list[_TransferRef] | _DeliveryRow]
         if (
@@ -806,7 +875,10 @@ class _KVCRCore:
         hints: object | None = None,
         *,
         expected_layout: list[str] | None = None,
+        ttl_ms: int | None = None,
     ) -> OpHandle:
+        if ttl_ms is not None:
+            _validate_ttl_ms("ttl_ms", ttl_ms, minimum=0)
         declaration = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
@@ -857,10 +929,14 @@ class _KVCRCore:
                             raise ValueError(
                                 "deposit layout must match existing G3 key layout"
                             )
+            if ttl_ms and self._idle_ttl is None:
+                self._idle_ttl = _IdleTTL(None, self.config.ttl_sweep_interval_ms)
+                self._enable_idle_sweeps()
             local_dram.deposit(
                 op_handle,
                 normalized,
                 no_evict=no_evict,
+                ttl_ms=ttl_ms,
                 hints=hints,
                 key_layout=declaration,
             )
@@ -873,7 +949,7 @@ class _KVCRCore:
         expected_layout: list[str] | None = None,
     ) -> OpHandle:
         """Check readiness on the current delivery route without reserving data."""
-        deadline = self._operation_deadline()
+        _, deadline = self._operation_window()
         declaration = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
@@ -1009,7 +1085,7 @@ class _KVCRCore:
                 ):
                     sources[key] = CacheTier.REMOTE_G2
             evict = self._remote_fw_dram.evicts_on_finish(request_id, named_source)
-            deadline = self._operation_deadline()
+            admitted_at, deadline = self._operation_window()
             if hint_fetch is not None:
                 self._independent_hint_handler.register_fetch(op_handle, hint_fetch)
             destinations = local_dram.fetch(
@@ -1018,6 +1094,7 @@ class _KVCRCore:
                 sources,
                 request_id,
                 deadline,
+                admitted_at=admitted_at,
                 hints=hints,
                 layout=requested,
                 evict_on_finish=evict,
@@ -1076,6 +1153,17 @@ class _KVCRCore:
                     progress_items = self._local_dram.poll_main(progress_items)
                 self._remote_fw_dram.poll_main(progress_items)
                 self._drain_invalidation()
+                if (
+                    self._idle_ttl is not None
+                    and self._local_dram is not None
+                    and (self._idle_worker is None or not self._idle_worker.stopping)
+                ):
+                    changed = self._idle_ttl.sweep(self._clock(), self._reclaim_idle)
+                    if changed or self._idle_capacity_pending:
+                        self._idle_capacity_pending = False
+                        pools = self._local_dram._pools
+                        pools._resume_capacity_waiters()
+                        pools._update_capacity_pressure()
         self._independent_hint_handler.poll()
         completed = self._completion_queue
         self._completion_queue = []
@@ -1103,6 +1191,7 @@ class _KVCRCore:
             self._progress.has_poll_work()
             or bool(self._pending_progress_items)
             or bool(self._resilience_errors)
+            or self._idle_capacity_pending
             or bool(self._completion_queue)
         )
 
@@ -1125,6 +1214,173 @@ class _KVCRCore:
             with self._poll_schedule_lock:
                 self._poll_scheduled = False
             logger.warning("KVCR schedule_poll callback failed", exc_info=True)
+
+    def serve_guard(
+        self, retained: dict[BlockKey, _G3Residency], default_ms: int | None
+    ) -> None:
+        """Take the retained disk mappings only when the primary has stopped."""
+        self._retained_g3 = retained
+        self._guard_serving = True
+        if default_ms is not None:
+            self._idle_ttl = _IdleTTL(default_ms, self.config.ttl_sweep_interval_ms)
+            self._enable_idle_sweeps()
+
+    def _save_idle(self, key: BlockKey, at: float, ttl_ms: int) -> None:
+        record = self._block_record_map[key]
+        with self._idle_stamp_lock:
+            previous = record.idle
+            if previous is None:
+                self._idle_generation += 1
+            else:
+                # Progress may have journaled this peer read before owner accounting.
+                at = max(at, previous.at)
+                if previous.at == at and previous.ttl_ms == ttl_ms:
+                    return
+            generation = previous.generation if previous else self._idle_generation
+            record.idle = _IdleStamp(at, ttl_ms, generation)
+            if self._idle_publish is not None:
+                self._idle_publish(key, record, previous is None)
+
+    def _restore_idle(
+        self,
+        records: dict[BlockKey, _BlockRecord],
+        timed: list[BlockKey],
+        prune_on_install: Callable[[float], bool] | None,
+    ) -> None:
+        # Installation can lag snapshot decoding or the Guard's last replay.
+        if self._idle_ttl is None:
+            self._idle_ttl = _IdleTTL(
+                self.config.idle_ttl_ms, self.config.ttl_sweep_interval_ms
+            )
+            self._enable_idle_sweeps()
+        now = self._clock()
+        reported = None
+        timed.sort(key=lambda key: records[key].idle.at)
+        for key in timed:
+            record = records[key]
+            stamp = record.idle
+            self._idle_generation = max(self._idle_generation, stamp.generation)
+            if stamp.at > now or stamp.deadline <= now:
+                del records[key]
+                retained = self._retained_g3.pop(key, None)
+                # One cutoff withdraws both tiers before any new journal writes.
+                if reported is None:
+                    reported = prune_on_install is not None and prune_on_install(now)
+                if reported:
+                    continue
+                if (
+                    not self._guard_serving
+                    and self._inventory_sink_callback is not None
+                ):
+                    self._local_dram._pools._residency_observer(key, _BlockRecord())
+                if record.local_dram is not None:
+                    self._publish_inventory((key,), CacheTier.LOCAL_G2, removed=True)
+                if retained is not None or record.g3 is not None:
+                    self._publish_inventory((key,), CacheTier.G3, removed=True)
+                continue
+            self._idle_ttl.restore(key, stamp)
+
+    def _enable_idle_sweeps(self) -> None:
+        self._progress.idle_clock = lambda: self._clock()
+        if self._guard_serving or self._idle_publish is not None:
+            self._idle_ttl.on_access = self._save_idle
+        if self._guard_serving:
+            # The Guard actor already polls the serving core.
+            return
+        self._residency_read_lock = self._state_lock
+        self._idle_worker = _IdleSweepWorker(
+            self._idle_ttl,
+            self._progress.idle_clock,
+            self._sweep_in_background,
+            self._progress._signal_wake,
+        )
+        self._progress.idle_tick = self._idle_worker.tick
+
+    def _sweep_in_background(self) -> None:
+        # Never take framework completions or run the owner poll on this thread.
+        worker = self._idle_worker
+        while not worker.stopping:
+            if self._state_lock.acquire(timeout=0.01):
+                break
+        else:
+            return
+        try:
+            deadline = self._idle_ttl.next_sweep
+            if worker.stopping or deadline is None or self._clock() < deadline:
+                return
+            pools = self._local_dram._pools
+            self._in_idle_sweep = True
+            pools._drain_source_completions()
+            self._drain_invalidation()
+            if self._idle_ttl.sweep(self._clock(), self._reclaim_idle):
+                if self._local_dram._capacity_waiters:
+                    self._idle_capacity_pending = True
+            if self._capacity_pressure_pools:
+                self._update_capacity_pressure(pools._reclaimable_slots())
+        finally:
+            self._in_idle_sweep = False
+            self._state_lock.release()
+
+        if self._idle_capacity_pending:
+            self._request_poll()
+        if self._idle_inventory is None:
+            return
+        # Keep the queue installed across callbacks. Concurrent owner events
+        # (including a redeposit) must follow the removals already committed.
+        while True:
+            with self._state_lock:
+                if not self._idle_inventory:
+                    self._idle_inventory = None
+                    return
+                event = self._idle_inventory.popleft()
+            self._send_inventory(event)
+
+    def _reclaim_idle(self, key: BlockKey) -> bool:
+        """Drop a whole idle key under the state lock, never invoking spill policy."""
+        record = self._block_record_map.get(key)
+        if record is None or (
+            record.local_dram is None
+            and record.g3 is None
+            and key not in self._retained_g3
+        ):
+            self._idle_ttl.discard(key)
+            return False
+        local, disk = record.local_dram, record.g3
+        g3 = self._g3
+        if (
+            key in self._invalidation_handler.pending_keys
+            or record.in_flight_ops
+            or (g3 is not None and key in g3._pending_keys)
+            or (disk is not None and disk.claim_count)
+        ):
+            return False
+
+        pools = self._local_dram._pools
+        if local is not None and not pools.withdraw_idle(key, record):
+            return False
+        # No new peer can claim this copy. Detach both tiers before any
+        # policy or inventory callback can look up (or redeposit) this key.
+        # A serving Guard only owns the retained mapping. The next G3 owner
+        # reconstructs free slots from the surviving mappings.
+        retained = self._retained_g3.pop(key, None)
+        if disk is not None:
+            g3.reclaim_idle(key, record)
+        if local is not None:
+            # Both tiers publish to the same recovery journal.
+            pools._reclaim_withdrawn(
+                key, record, local, "idle_ttl", residency_published=disk is not None
+            )
+        elif retained is not None:
+            # A disk-only key was never admitted to the Guard's G2 policy.
+            self._idle_ttl.discard(key)
+            self._update_block_hash_index(key, record)
+            self._prune_block_record(key)
+        else:
+            self._prune_block_record(key)
+            self._on_remove(self._block_meta(key, record, g3._size_bytes(disk)))
+        if retained is not None or (disk is not None and not g3.is_ready(key)):
+            self._publish_inventory((key,), CacheTier.G3, removed=True)
+        return True
 
     def _drain_invalidation(self) -> None:
         # Cheap when nothing is pending; otherwise a released or finished user
@@ -1178,6 +1434,9 @@ class _KVCRCore:
     def close(self) -> None:
         if self._closed:
             return
+        if self._idle_worker is not None:
+            # A sink can re-enter KVCR. Never join it with the state lock held.
+            self._idle_worker.close()
         with self._poll_schedule_lock:
             self._poll_schedule_enabled = False
         # Assumption: the framework drains submitted jobs before close.
@@ -1282,11 +1541,11 @@ class _KVCRCore:
                     self.nixl_agent_name,
                     len(statuses),
                     ordinal,
-                    statuses.count((QueryStatus.HIT, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHING, CacheTier.LOCAL_G2)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.G3)),
-                    statuses.count((QueryStatus.FETCHABLE, CacheTier.REMOTE_G2)),
-                    statuses.count((QueryStatus.MISS, None)),
+                    statuses.count(_LOCAL_HIT),
+                    statuses.count(_LOCAL_FILLING),
+                    statuses.count(_G3_FETCHABLE),
+                    statuses.count(_REMOTE_FETCHABLE),
+                    statuses.count(_MISS),
                     remote._options.opportunistic_query,
                     hint is not None,
                     hint.failed if hint is not None else None,
@@ -1304,7 +1563,7 @@ class _KVCRCore:
             local and local.state is _LocalDramState.READY and not local.pending_labels
         )
         entry = self._block_hash_map.get(block_hash)
-        if resident or key in self._retained_g3_keys:
+        if resident or key in self._retained_g3:
             if entry is None:
                 self._block_hash_map[block_hash] = key
             elif isinstance(entry, set):
@@ -1331,15 +1590,24 @@ class _KVCRCore:
     ) -> bool:
         if not keys:
             return True
-        callback = self._inventory_sink_callback
-        kind = "removed" if removed else "stored"
-        if callback is None:
+        if self._inventory_sink_callback is None:
+            kind = "removed" if removed else "stored"
             if self._key_history_enabled:
                 self._log_key_history("inventory_no_callback", keys, tier, kind)
             return False
         event = InventoryEvent(tuple(keys), tier, removed)
+        if self._in_idle_sweep and self._idle_inventory is None:
+            self._idle_inventory = deque()
+        if self._idle_inventory is not None:
+            self._idle_inventory.append(event)
+            return True
+        return self._send_inventory(event)
+
+    def _send_inventory(self, event: InventoryEvent) -> bool:
+        tier = event.tier
+        kind = "removed" if event.removed else "stored"
         try:
-            callback(event)
+            self._inventory_sink_callback(event)
         except Exception:
             if self._key_history_enabled:
                 self._log_key_history("inventory_failed", event.keys, tier, kind)
@@ -1390,6 +1658,10 @@ class _KVCRCore:
             for name, watermark in self._capacity_low_watermarks.items()
             if watermark and reclaimable_slots[name] < watermark
         }
+        if self._in_idle_sweep:
+            # Rearm pools that recovered. Only the owner issues new requests.
+            self._capacity_pressure_pools.intersection_update(pressured)
+            return
         newly_pressured = pressured - self._capacity_pressure_pools
         self._capacity_pressure_pools = pressured
         if not newly_pressured:
@@ -1422,10 +1694,7 @@ class _KVCRCore:
     def _remove_block_dependencies(self, op: _Op) -> None:
         self._outstanding_operations -= 1
         for key in op.keys:
-            record = self._block_record_map.get(key)
-            if record is not None:
-                record.discard_in_flight_op(op.op_id)
-                self._prune_block_record(key)
+            self._prune_block_record(key, op.op_id)
 
     # Cross-backend DRAM coordination.
 
@@ -1645,10 +1914,13 @@ class _KVCRCore:
         *,
         success: bool,
         failures: Mapping[BlockKey, OpEntryResult] | None = None,
+        completed_at: float | None = None,
     ) -> list[BlockKey]:
         if self._local_dram is None:
             raise RuntimeError("remote fetch completed without local DRAM")
-        return self._local_dram.complete_fill(keys, success=success, failures=failures)
+        return self._local_dram.complete_fill(
+            keys, success=success, failures=failures, completed_at=completed_at
+        )
 
     def _discard_local_dram_fill(
         self,
@@ -1681,9 +1953,20 @@ class _KVCRCore:
 
     def _on_remove(self, meta: BlockMeta) -> None:
         key = meta.block_key
-        self._update_block_hash_index(key, self._block_record_map.get(key))
+        record = self._block_record_map.get(key)
+        self._update_block_hash_index(key, record)
         if not meta.resident_tiers & {CacheTier.LOCAL_G2, CacheTier.G3}:
+            if self._idle_ttl is not None:
+                if key in self._retained_g3:
+                    self._idle_ttl.resume(key)
+                else:
+                    self._idle_ttl.discard(key)
+                    if record is not None:
+                        record.idle = None
             self._policy.on_remove(meta)
+        elif self._idle_ttl is not None:
+            # Invalidation or a MOVE can leave only a previously protected copy.
+            self._idle_ttl.resume(key)
 
     def _block_meta(
         self,
@@ -1707,26 +1990,38 @@ class _KVCRCore:
             position=record.position,
         )
 
-    def _record_access(self, keys: Collection[BlockKey]) -> None:
+    def _record_access(
+        self, keys: Collection[BlockKey], *, completed_at: float | None
+    ) -> None:
         now = self._clock()
         for key in keys:
             record = self._block_record_map[key]
             record.access_count += 1
             record.last_access = now
+            # Unstamped completions predate the first per-deposit TTL.
+            if self._idle_ttl is not None and completed_at is not None:
+                self._idle_ttl.touch(key, completed_at)
 
-    def _prune_block_record(self, key: BlockKey) -> None:
+    def _prune_block_record(
+        self, key: BlockKey, finished_op: _OpId | None = None
+    ) -> None:
         record = self._block_record_map.get(key)
-        if record is not None and record.pending_invalidation:
+        if record is None:
+            return
+        if finished_op is not None:
+            record.discard_in_flight_op(finished_op)
+            if self._idle_ttl is not None and not record.in_flight_ops:
+                self._idle_ttl.resume(key)
+        if key in self._invalidation_handler.pending_keys:
             self._invalidation_handler.notify(key)
+            return
         if (
-            record is not None
-            and record.block_hash is None  # The index still needs it on removal.
+            record.block_hash is None  # The index still needs it on removal.
             and record.fw_mem is None
             and record.local_dram is None
             and record.g3 is None
             and not record.in_flight_ops
-            and not record.pending_invalidation
-            and key not in self._retained_g3_keys
+            and key not in self._retained_g3
         ):
             self._block_record_map.pop(key)
 
@@ -1756,8 +2051,9 @@ class _KVCRCore:
 
     # Timing and telemetry helpers.
 
-    def _operation_deadline(self) -> float:
-        return self._clock() + self.config.operation_timeout_ms / 1000
+    def _operation_window(self) -> tuple[float, float]:
+        now = self._clock()
+        return now, now + self.config.operation_timeout_ms / 1000
 
     def _record_duration_enabled(
         self, scope: str, started_at: float | None, result: str

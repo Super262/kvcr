@@ -636,6 +636,7 @@ class _RemoteFWDram:
                     accepted_keys = kvcr._complete_local_dram_fill(
                         tuple(key for key in op.ordered_keys if key in completed_keys),
                         success=True,
+                        completed_at=op.completed_at,
                     )
                 # A fully served fill has no failures, so build no results for it.
                 if len(completed_keys) != len(op.keys):

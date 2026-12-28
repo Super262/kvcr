@@ -163,6 +163,9 @@ class _Op:
 class _ProgressOp(_Op, ABC):
     """An operation that can be owned and advanced by progress."""
 
+    # The owner can consume successful reads long after native completion.
+    completed_at: float | None = None
+
     @abstractmethod
     def progress(
         self, progress: "_KVCRProgress", event: object | None
@@ -236,6 +239,9 @@ class _KVCRProgress:
         # Backend retries may need polling without a wakeup signal.
         self._needs_poll = needs_poll
         self._schedule_poll = schedule_poll
+        self.idle_clock: Callable[[], float] | None = None
+        self.idle_tick: Callable[[], float | None] | None = None
+        self._idle_delay: float | None = None
         self._wake_pipe: tuple[Connection, Connection, int] | None = None
         self._close_requested = False
         self._thread = threading.Thread(
@@ -895,6 +901,8 @@ class _KVCRProgress:
 
     def _wait_for_work(self, timeout: float) -> None:
         """Wait for input, then drain pending wake signals."""
+        if self._idle_delay is not None:
+            timeout = min(timeout, self._idle_delay)
         read_fd = self._wake_pipe[0].fileno()
         if not self._wait_for_input(read_fd, timeout):
             return
@@ -953,11 +961,16 @@ class _KVCRProgress:
             backend_work |= op_work
             if done and self._in_flight_ops.get(op_id) is op:
                 self._in_flight_ops.pop(op_id)
+                if self.idle_clock is not None and op.completed_at is None:
+                    op.completed_at = self.idle_clock()
                 completed_ops.append(op)
         completed = self._flush()
         completed.extend(completed_ops)
         self._completed_backlog.extend(completed)
         published += self._publish_completed(self._batch_size - published)
+        # Busy iterations skip _wait_for_work entirely. Check the timer on both paths.
+        if self.idle_tick is not None and not self._close_requested:
+            self._idle_delay = self.idle_tick()
         return bool(submissions) or backend_work or bool(completed) or published > 0
 
     def _publish_completed(self, limit: int) -> int:

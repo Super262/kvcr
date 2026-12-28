@@ -103,7 +103,7 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
     def __post_init__(self) -> None:
         self.slots = tuple(self.slots)
         if self.key_layout is None:
-            self.key_layout = tuple(label for label, _ in self.slots)
+            self.key_layout = self.layout
         if self.state is _LocalDramState.FILLING:
             self.pending_labels = {label for label, _ in self.slots}
         if self.pending_labels and not self.writers:
@@ -164,6 +164,21 @@ class _LocalDramResidency(msgspec.Struct, gc=False, eq=False):
                 indices[label] = None if label in indices else index
             self.indices_by_label = indices
 
+    def deposit_indices(self, requested: Sequence[str]) -> Sequence[int] | None:
+        """Return the source mapping, () for a hit, or None for a mismatch."""
+        pending = self.pending_labels
+        if not pending and self.layout == tuple(requested):
+            return ()
+        self.prepare_label_index()
+        indices = _layout_indices(
+            self.layout, requested, indices_by_label=self.indices_by_label
+        )
+        if indices is None:
+            return None
+        if not pending or pending.isdisjoint(requested):
+            return ()
+        return indices
+
     def ready_indices(self, requested: Sequence[str]) -> list[int] | None:
         if self.pending_labels and not self.pending_labels.isdisjoint(requested):
             return None
@@ -200,7 +215,12 @@ class _SourceState:
         self.read_grace: OrderedDict[BlockKey, float] = OrderedDict()
         self.operations = 0
         self.completions: queue.SimpleQueue[
-            tuple[tuple[BlockKey, ...], tuple[_LocalDramResidency, ...], bool]
+            tuple[
+                tuple[BlockKey, ...],
+                tuple[_LocalDramResidency, ...],
+                bool,
+                float | None,
+            ]
         ] = queue.SimpleQueue()
 
     def add_partial_readers(self, op_id: _OpId, new: dict[BlockKey, None]) -> None:
@@ -236,6 +256,7 @@ class _LocalDramPools:
 
         self._kvcr = kvcr
         self._source_state = _SourceState()
+        self._journal_read: Callable[[tuple[BlockKey, ...], float], None] | None = None
         self._read_grace_seconds = kvcr.config.partial_delivery_grace_ms / 1000
         self._next_grace_check = float("-inf")
         self._draining_source_completions = False
@@ -305,7 +326,7 @@ class _LocalDramPools:
             residency.pending_labels
             or residency.state is not _LocalDramState.READY
             or residency.retire_on_release
-            or self._kvcr._block_record_map[key].pending_invalidation
+            or key in self._kvcr._invalidation_handler.pending_keys
         ):
             return
         if refs is None and self._kvcr.framework_control is not None:
@@ -437,9 +458,18 @@ class _LocalDramPools:
     ) -> None:
         """Queue reader release; retain eviction protection until access accounting."""
         state = self._source_state
+        at = (
+            self._kvcr._clock()
+            if success and self._kvcr._idle_ttl is not None
+            else None
+        )
+        # The outstanding reader still pins these records. Journal the access
+        # before queueing release, without holding the source lock.
+        if at is not None and self._journal_read is not None:
+            self._journal_read(keys, at)
         with state.lock:
             state.operations -= 1
-            state.completions.put((keys, sources, success))
+            state.completions.put((keys, sources, success, at))
 
     def finish_partial_reads(
         self,
@@ -514,11 +544,11 @@ class _LocalDramPools:
             self._expire_read_grace()
             while True:
                 try:
-                    keys, sources, success = completions.get_nowait()
+                    keys, sources, success, at = completions.get_nowait()
                 except queue.Empty:
                     break
                 if success:
-                    self._kvcr._record_access(keys)
+                    self._kvcr._record_access(keys, completed_at=at)
                 grace_protected = []
                 with state.lock:
                     for key, residency in zip(keys, sources):
@@ -536,8 +566,7 @@ class _LocalDramPools:
                     self._remove_evictable(key, residency)
                 for key, residency in zip(keys, sources):
                     record = self._kvcr._block_record_map.get(key)
-                    if record is not None and record.pending_invalidation:
-                        self._kvcr._invalidation_handler.notify(key)
+                    self._kvcr._invalidation_handler.notify(key)
                     if (
                         record is not None
                         and record.local_dram is residency
@@ -576,6 +605,9 @@ class _LocalDramPools:
         seen every block first.
         """
         occupied = {pool_name: set() for pool_name in self._regions}
+        # A single slot always contributes one to its parent pool, irrespective
+        # of its part label. Share the immutable count across recovered blocks.
+        single_slot_counts = {name: ((name, 1),) for name in self._regions}
         for key, record in records.items():
             residency = record.local_dram
             if residency is None:
@@ -587,7 +619,10 @@ class _LocalDramPools:
             ):
                 raise ValueError("invalid local DRAM recovery slots")
             labels: set[str] = set()
+            size = 0
             for label, slot in residency.slots:
+                if not isinstance(label, str):
+                    raise ValueError("invalid local DRAM recovery slots")
                 pool_name, separator, part = label.partition(":")
                 pool = self._regions.get(pool_name)
                 if (
@@ -600,13 +635,15 @@ class _LocalDramPools:
                     raise ValueError("invalid local DRAM recovery slots")
                 labels.add(label)
                 occupied[pool_name].add(slot)
-            declaration = self._kvcr._validate_expected_layout(
-                list(residency.key_layout)
-            )
-            if tuple(declaration) != residency.layout:
+                size += pool[2]
+            # Slots already validate pool names and named parts. The declared
+            # layout must match them in full, including repeated pools.
+            if tuple(residency.key_layout) != residency.layout:
                 raise ValueError("invalid local DRAM recovery layout")
             # Byte counts depend on the receiving core's pool geometry.
-            residency._cached_size = None
+            residency._cached_size = size
+            if len(residency.slots) == 1:
+                residency._pool_counts = single_slot_counts[pool_name]
             residency.refs = {}
             self._publish_source(key, residency)
         self._free_slots = {
@@ -673,7 +710,7 @@ class _LocalDramPools:
             residency = record.local_dram if record is not None else None
             if (
                 residency is None
-                or record.pending_invalidation
+                or key in self._kvcr._invalidation_handler.pending_keys
                 and op_id not in (record.in_flight_ops or ())
                 or residency.state is not _LocalDramState.READY
                 and not (allow_filling and residency.state is _LocalDramState.FILLING)
@@ -792,8 +829,7 @@ class _LocalDramPools:
         ):
             raise RuntimeError(f"invalid local DRAM claim for {key!r}")
         residency.claim_count -= 1
-        if record.pending_invalidation:
-            self._kvcr._invalidation_handler.notify(key)
+        self._kvcr._invalidation_handler.notify(key)
         if residency.claim_count == 0:
             self._after_last_claim(key, residency)
 
@@ -801,7 +837,10 @@ class _LocalDramPools:
         state = self._source_state
         record = self._kvcr._block_record_map[key]
         if residency.state is _LocalDramState.READY and not residency.retire_on_release:
-            if not record.pending_invalidation and key not in state.read_grace:
+            if (
+                key not in self._kvcr._invalidation_handler.pending_keys
+                and key not in state.read_grace
+            ):
                 self._make_evictable(key)
             return False
         with state.lock:
@@ -817,6 +856,17 @@ class _LocalDramPools:
             self._kvcr._prune_block_record(key)
         if not self._kvcr._closed and not self._draining_source_completions:
             self._resume_capacity_waiters()
+        return True
+
+    def withdraw_idle(self, key: BlockKey, record: "_BlockRecord") -> bool:
+        """Serialize the final eligibility check and withdrawal with peer claims."""
+        state = self._source_state
+        with state.lock:
+            if not self._queueable(key, record) or self.retains_partial_read(key):
+                return False
+            state.withdraw(key)
+        self._remove_evictable(key, record.local_dram)
+        record.local_dram = None
         return True
 
     def _drop(self, key: BlockKey) -> None:
@@ -843,13 +893,16 @@ class _LocalDramPools:
         record: "_BlockRecord",
         residency: _LocalDramResidency,
         reason: str,
+        *,
+        residency_published: bool = False,
     ) -> None:
         """Free a READY copy already withdrawn from the source index and report
         its removal."""
         core = self._kvcr
         if core._key_history_enabled:
             core._log_key_history("remove", (key,), CacheTier.LOCAL_G2, reason)
-        self._residency_observer(key, record)
+        if not residency_published:
+            self._residency_observer(key, record)
         self._free(residency.slots)
         self.abandon_capacity_eviction(key)
         core._prune_block_record(key)
@@ -1011,7 +1064,7 @@ class _LocalDramPools:
         """Whether this copy is eligible for capacity eviction."""
         residency = record.local_dram
         return not (
-            record.pending_invalidation
+            key in self._kvcr._invalidation_handler.pending_keys
             or residency is None
             or residency.state is not _LocalDramState.READY
             or residency.claim_count
@@ -1027,6 +1080,9 @@ class _LocalDramPools:
             raise RuntimeError(f"missing block record for {key!r}")
         if not self._queueable(key, record):
             return
+        # A release, completed reader or expired grace can unblock an idle key.
+        if self._kvcr._idle_ttl is not None:
+            self._kvcr._idle_ttl.resume(key)
         residency = record.local_dram
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, self._size_bytes(residency)),
@@ -1087,6 +1143,6 @@ class _LocalDramPools:
         return residency._cached_size
 
     def _update_capacity_pressure(self) -> None:
-        if self._kvcr._capacity_needed_callback is None:
+        if self._kvcr._capacity_needed_callback is None or self._kvcr._in_idle_sweep:
             return
         self._kvcr._update_capacity_pressure(self._reclaimable_slots())

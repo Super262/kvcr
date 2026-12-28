@@ -18,6 +18,7 @@ from nixl import nixlRemoteDisconnectError
 
 from kvcr.runtime import progress as progress_module
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
+from kvcr.runtime.idle_ttl import _IdleSweepWorker, _IdleTTL
 from kvcr.runtime.progress import (
     _KVCRProgress,
     _MemDescriptor,
@@ -25,7 +26,7 @@ from kvcr.runtime.progress import (
     _TransferRef,
     _wait_for_wake,
 )
-from kvcr.types import RegionDescriptor
+from kvcr.types import BlockKey, RegionDescriptor
 
 
 class _TransferAgent:
@@ -1101,3 +1102,43 @@ def test_wake_wait_accepts_descriptors_past_the_select_limit() -> None:
             if descriptor is not None:
                 os.close(descriptor)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_idle_timer_caps_wait_and_wakes_after_first_deadline(monkeypatch):
+    due = threading.Event()
+    now = 0.0
+
+    def wait(fd, timeout):
+        nonlocal now
+        if timeout == 0.005:
+            now = 0.005
+        return _wait_for_wake(fd, timeout)
+
+    waits = _WaitRecorder(monkeypatch, wait)
+
+    progress = _KVCRProgress(
+        lambda _: None,
+        lambda *_: ({}, False),
+        list,
+        lambda: None,
+        wait_for_input=waits.wait_for_input,
+    )
+    index = _IdleTTL(5, 5)
+    key = BlockKey(b"key")
+
+    def sweep():
+        index.discard(key)
+        due.set()
+
+    worker = _IdleSweepWorker(index, lambda: now, sweep, progress._signal_wake)
+    progress.idle_tick = worker.tick
+    progress.start()
+    try:
+        assert waits.long_wait.wait(3)
+        index.touch(key, now)
+        assert due.wait(2)
+        assert waits.long_wait_woken[0]
+        assert 0.005 in waits.waits
+    finally:
+        worker.close()
+        progress.close()

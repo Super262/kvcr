@@ -548,6 +548,11 @@ def test_multi_pool_residency_moves_and_evicts_as_one_key(labeled, monkeypatch) 
     assert residency.pending_labels is None and residency.writers is None
     assert not gc.is_tracked(residency)
     assert not gc.is_tracked(kvcr._core._block_record_map[first])
+    # An exact replay may reuse every slot, including repeated pool names.
+    duplicate = kvcr.deposit({first: descriptors}, no_evict=True)
+    claimed = dict(kvcr.poll_completed())[duplicate][first]
+    assert claimed.success and claimed.release_handle is not None
+    assert kvcr.release([claimed.release_handle]) == [(claimed.release_handle, True)]
     duplicate = kvcr.deposit({first: descriptors[1:] + descriptors[:1]})
     assert dict(kvcr.poll_completed())[duplicate][first].success is labeled
     assert len(agent.transfers) == 1
@@ -1757,6 +1762,37 @@ def test_a_recovered_pool_deposits_into_free_rows_then_evicts_to_admit_more() ->
     ]
     assert local.raw[:block_size] == b"s" * block_size
     assert local.raw[2 * block_size : 3 * block_size] == b"n" * block_size
+
+
+@pytest.mark.parametrize("reordered", [False, True])
+def test_recovery_checks_order_and_counts_repeated_pools(reordered):
+    pools = [ctypes.create_string_buffer(48), ctypes.create_string_buffer(16)]
+    source = ctypes.create_string_buffer(32)
+    kvcr = _two_pool_kvcr(
+        FakeNixlAgent(),
+        pools,
+        source,
+        KVCRConfig("target", [("full", 16), ("swa", 8)]),
+    )
+    key = BlockKey(b"mixed")
+    record = _recovered_record(g2=[("full", 0), ("swa", 1), ("swa", 0)])
+    residency = record.local_dram
+    residency._cached_size = 7  # Geometry of the previous owner.
+    if reordered:
+        residency.key_layout = ("swa", "swa", "full")
+        with pytest.raises(ValueError, match="invalid local DRAM recovery layout"):
+            install_recovery_records(kvcr._core, {key: record})
+        return
+    left = _recovered_record(g2=[("full:a", 1)])
+    right = _recovered_record(g2=[("full:b", 2)])
+    install_recovery_records(
+        kvcr._core, {key: record, BlockKey(b"a"): left, BlockKey(b"b"): right}
+    )
+    assert left.local_dram.layout != right.local_dram.layout
+    assert left.local_dram.pool_counts == (("full", 1),)
+    assert left.local_dram.pool_counts is right.local_dram.pool_counts
+    assert kvcr._core._local_dram._pools._size_bytes(residency) == 32
+    assert residency.indices_by_label == {"full": 0, "swa": None}
 
 
 def test_installing_records_into_a_core_that_holds_some_is_refused() -> None:

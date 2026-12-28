@@ -159,6 +159,12 @@ The callback names above represent services implemented by the framework adapter
 
 Set `KVCRConfig.partial_delivery_grace_ms` to a positive number of milliseconds on the source to protect a key in KVCR-owned DRAM during a partial peer delivery and for that interval after each successful partial delivery. The default is `0`, which disables this protection. Invalidation can then close the source to the next layer while the current transfer finishes safely. A promoted Guard uses the default.
 
+Set `KVCRConfig.idle_ttl_ms` to a positive number of milliseconds to expire idle KVCR-managed blocks. The default is `None` (disabled). A positive `deposit(..., ttl_ms=...)` overrides the default for those keys. Zero requests `no_retain` for that deposit only. Millisecond settings and overrides must fit in an unsigned 64-bit integer. Successful deposits and reads refresh the idle deadline shared by the G2 and G3 copies. A query alone leaves it unchanged.
+
+Once a deposit completes, idle expiry continues even if the framework stops polling. KVCR checks deadlines every `ttl_sweep_interval_ms` (default 5000 ms) in batches of up to 64 candidates. Continue calling `poll_completed()` to finish submitted operations and consume their results. Active claims, incomplete fills, transfers and partial-read grace protect the whole key. Once eligible, both copies become unavailable and their slots can be reused. This does not overwrite old bytes. Guarded workers carry these deadlines through failover and handback.
+
+Enabling TTL globally or on a deposit allows inventory notifications and policy callbacks to run on a background worker. Keep policy hooks short. A background inventory callback can query residency and should return promptly. KVCR queues subsequent stores and removals in order while it runs. A slow sink delays further background batches. Use the owner thread for submissions, polling and `close()`. Closing stops new sweeps and waits for pending inventory notifications before releasing storage.
+
 Same-process DRAM and GPU copies with the UCX backend use CUDA 13 batching by default when compatible `cuda-bindings` are available and the GPU's primary context is already active. Unsupported batches fall back to NIXL before submission. Set `KVCR_LOCAL_CUDA_BATCH=0` before creating KVCR to force NIXL.
 
 To verify the fast path, enable `INFO` logging for `kvcr.runtime.progress` before starting the worker. Each agent logs `KVCR local cudaMemcpyBatchAsync completed agent=… device=…` once, after its first successful same-process batch.
@@ -285,7 +291,69 @@ Registering a large host pool can take tens of seconds, so a Guard prepares its 
 
 Both are off by default and uncapped in volume. Fingerprints are unsalted and request IDs are logged in clear, so restrict access to these logs.
 
-Recovered blocks have no claims or old access timestamps and enter the eviction list. Reuse gives them a new timestamp under the configured policy. Recovery covers new requests; in-flight operations need caller-level retries. The promoted Guard answers stale requests, even when it has no data to serve.
+Guarded primaries negotiate idle TTL and the sweep interval on claim. Keep these values consistent across replacements. The service accepts the primary's settings by default. Use `--idle-ttl-ms` and `--ttl-sweep-interval-ms` to require specific matching values. Workers and the Guard must share the Linux boot ID and time namespace. A legacy service cannot acknowledge TTL, so use a compatible service before enabling it.
+
+The journal carries the last successful access and effective TTL, including per-deposit overrides. When the service advertises compact renewals, a hit with an unchanged TTL and a matching lease-local binding uses 16 bytes. A keyed frame establishes the binding. Changes of TTL, slot collisions and older TTL-aware services use keyed updates. Size the journal for keyed traffic as well. Each renewal publishes its own timestamp. A full or malformed journal disables warm recovery for that lease. If a TTL change makes the full handback record exceed the frame limit, the replacement starts cold and can journal new writes.
+
+Standby replay drains the journal tail before filtering expired copies. During promotion the Guard serves G2 and can expire retained G3 mappings without opening disk files. The next primary reconstructs its free slots from surviving records.
+
+#### Guard inventory during failover
+
+The worker's inventory callback lives in the worker process. To receive events while the Guard owns the pool, bind a Unix datagram socket in a private directory shared with the service and pass `--inventory-socket-path /run/kvcr/inventory.sock` to the service. The receiver owns this path. Use a separate path for the service's claim socket. Each datagram contains one MessagePack map. For example, in a local indexer:
+
+```python
+import socket
+import msgspec
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+    receiver.bind("/run/kvcr/inventory.sock")
+    while True:
+        message = msgspec.msgpack.decode(receiver.recv(128 * 1024))
+        event = message["event"]
+        update_inventory(
+            message["guard_index"], message["generation"],
+            event["keys"], event["tier"], event["removed"],
+        )
+```
+
+The guard index and pool generation identify the source. Keys are bytes. Expiry reports each withdrawn tier (`DRAM` or `G3`) with `removed=True`, including withdrawals at promotion and handback. When both peers support it and the Guard has an inventory destination, the replacement sends a single 16-byte journal frame if it finds expired blocks during installation. The Guard applies that cutoff before replaying new writes and reports the old tiers, even when the new owner reuses the same key. Without a Guard destination, configure the worker callback to receive these removals. The standby stays silent for ordinary journal traffic. Recovered survivors keep their existing inventory.
+
+Without a socket path the service does not publish inventory. Specifying only the socket path keeps best-effort delivery. The receiver can start late, but missed datagrams are dropped and warnings are rate-limited. Make removals idempotent and resynchronize inventory on takeover or after loss.
+
+##### Acknowledged delivery
+
+To retain unacknowledged events across service restarts, add `--inventory-outbox /var/lib/kvcr/events.db` to the service arguments alongside `--inventory-socket-path`. Use a dedicated file on a local filesystem in a private, persistent directory with space for SQLite and its sidecars. Keep it outside the pool directory and reuse the same destination path on restart. Only one service may open the file. Local commits add disk latency to the Guard. A background sender handles network waits, retries and acknowledgements independently of promotion and handback.
+
+The service commits a MessagePack payload before sending it. It retries a committed event with the same `delivery_id` until acknowledged, including after a process crash. SQLite WAL with synchronous NORMAL does not guarantee the last commits survive a host power failure. Within a guard index and pool generation, the sender waits for the head event's ACK before sending the next one. Other generations get a turn even when that reply is missing. Each send has a fresh return address.
+
+The local indexer must persist the effect and deduplication decision before acknowledging. Use `recvfrom` and reply from the same bound socket. For example, the receiver loop can delegate persistence and reconciliation to the application:
+
+```python
+while True:
+    packet, sender = receiver.recvfrom(128 * 1024)
+    message = msgspec.msgpack.decode(packet)
+    apply_or_reconcile_once(message)
+    ack = {
+        "guard_index": message["guard_index"],
+        "generation": message["generation"],
+        "ack": message["delivery_id"],
+    }
+    try:
+        receiver.sendto(msgspec.msgpack.encode(ack), sender)
+    except OSError:
+        # A slow transaction may have outlived this attempt's return address.
+        continue
+```
+
+The application implements `apply_or_reconcile_once` using these rules:
+
+- Deduplicate by `delivery_id`. Acknowledge duplicates and retired generations without changing current inventory.
+- A handback can reuse the pool generation. Worker callbacks and service datagrams have no common ordering. On handback or full resynchronization, establish a consistent inventory snapshot and record its local monotonic time boundary. Ignore and acknowledge earlier `observed_ns` values covered by that snapshot. Removals replayed from an installation frame use the replacement's installation time, even when the Guard drains the frame later. Compare only within the same `clock` (Linux boot ID and time namespace). Reconcile on a clock change.
+- A control message with `resync_required=True`, `guard_index=-1` and empty `generation` covers this service's entire destination. It has no `event`. Rebuild inventory and advance the snapshot boundary before acknowledging. The control message's timestamp cannot serve as that boundary. Normal packets from before the snapshot may still be in flight.
+
+The normal queue holds at most 100,000 messages or 64 MiB of encoded payload by default. Set `--inventory-outbox-bytes` to change the payload budget. Allow extra disk space for indexes, free pages and WAL. Replay pruning groups up to 64 keys per tier within a byte limit. An exhausted budget, an event over 120 KiB or an unclean service shutdown requests resynchronization through a reserved control row. Older admitted events stay queued. If local storage fails, the service requests resynchronization again when storage recovers. Individual changes that could not be persisted require reconciliation.
+
+Recovered blocks enter the eviction list without claims or LRU access timestamps. Reuse gives them a new timestamp under the configured policy. Idle deadlines remain independent of LRU ordering. Recovery covers new requests; in-flight operations need caller-level retries. The promoted Guard answers stale requests, even when it has no data to serve.
 
 - Any Guard failure stops the service.
 - Journal overflow disables warm recovery for that group. Watch for `KVCR pool recovery disabled`. The primary stops publishing and the Guard drops its mirrored state; the service continues. The journal is fixed at 100 MiB, so larger blocks, shorter pool names, or fewer pool locations per key can reduce pressure.
